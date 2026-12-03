@@ -1,9 +1,14 @@
 // Reference example of config/database.js: the real MySQL shape, with
 // credentials read from the environment (.env) rather than hardcoded.
-// The example mirrors the tracked config/database.js so the committed
-// shape always documents reality. See .env.example for the variables.
+//
+// KEEP IN SYNC WITH config/database.js: this example must mirror the tracked
+// config/database.js exactly (except for this header). Whenever that file
+// changes, apply the same change here so the committed example always
+// documents reality. See .env.example for the variables.
 
-require('dotenv').config();
+if (process.env.NODE_ENV !== 'production') {
+  require('dotenv').config();
+}
 
 const ENV = process.env.NODE_ENV || 'development';
 
