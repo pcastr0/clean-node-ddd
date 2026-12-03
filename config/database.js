@@ -1,4 +1,10 @@
-require('dotenv').config();
+// dotenv is loaded only outside production: dev/test read credentials from the
+// gitignored .env (the sequelize CLI loads this file directly, without
+// config/index.js, so the .env load must happen here). Production keeps a pure
+// URL-based path — the production migration invocation passes --url explicitly.
+if (process.env.NODE_ENV !== 'production') {
+  require('dotenv').config();
+}
 
 const ENV = process.env.NODE_ENV || 'development';
 

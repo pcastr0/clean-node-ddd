@@ -206,7 +206,9 @@ TOTAL_STAGES=10
 # --auto        non-interactive mode for smoke testing/automation: pauses
 #               auto-continue, every gate verifies itself programmatically.
 # --regenerate  (only with --auto) answer the existing-.env question with
-#               "regenerate" so the smoke can exercise that branch.
+#               "regenerate" so the smoke can exercise that branch. Alone it
+#               is meaningless in an interactive run (the wizard asks anyway),
+#               so it is refused with a usage note instead of being ignored.
 AUTO=0
 REGENERATE=0
 for arg in "$@"; do
@@ -217,9 +219,42 @@ for arg in "$@"; do
   esac
 done
 
+if (( REGENERATE )) && ! (( AUTO )); then
+  warn "--regenerate is only valid together with --auto."
+  say  "It pre-answers the existing-.env question of a non-interactive smoke run."
+  say  "To set up interactively, just run: npm run setup — the wizard asks whether"
+  say  "  to keep or rotate credentials when an .env already exists."
+  say  "To rotate credentials non-interactively: npm run setup -- --auto --regenerate"
+  exit 1
+fi
+
+# ── Topology ────────────────────────────────────────────────────────────────
+# The machine layout this wizard builds, as the single source of truth for
+# everything below: two isolated MySQL containers (env label, container name,
+# host port each) plus the web port. No bare container names or ports appear
+# later — every reference goes through these constants.
+DEV_ENV=development
+DEV_CONTAINER=clean-node-ddd-mysql-dev
+DEV_PORT=3306
+TEST_ENV='test' # quoted: the bare word 'test' is also a shell builtin
+TEST_CONTAINER=clean-node-ddd-mysql-test
+TEST_PORT=3307
+WEB_PORT=3000
+# The databases as "env label container" pairs, in the order the wizard waits
+# for, migrates, and reports them.
+DATABASES=(
+  "$DEV_ENV $DEV_CONTAINER"
+  "$TEST_ENV $TEST_CONTAINER"
+)
+
 # ── Wizard helpers ──────────────────────────────────────────────────────────
 
 ok() { printf '  %s✓%s %s\n' "$GREEN" "$RESET" "$1"; }
+
+# The standard remediation whenever the containers must adopt the current .env
+# credentials (or a fresh start is needed for another reason): MySQL binds
+# credentials at FIRST start, so this always recreates containers AND volumes.
+RESET_AND_RERUN='docker compose down -v && npm run setup (destroys data)'
 
 # troubleshoot "What failed" "hint 1" "hint 2" ... prints the troubleshooting
 # panel for the current stage and exits: the wizard is resumable by re-running.
@@ -265,6 +300,14 @@ wait_healthy() {
 gen_user() { printf 'app_%s' "$(openssl rand -hex 8)"; }
 gen_pw()   { openssl rand -hex 24; }
 
+# gen_credential KEY: a fresh value for KEY — username shape for DB_USERNAME,
+# random password shape for any other key. The one place that decides which
+# generator a key uses; both the first-run generation and the fill-in of
+# individual missing keys go through it.
+gen_credential() {
+  if [[ "$1" == "DB_USERNAME" ]]; then gen_user; else gen_pw; fi
+}
+
 # db_migrated CONTAINER: true when SequelizeMeta exists in the container's
 # clean_node_ddd database — the record that migrations have run. Uses the
 # container's own env for credentials, so nothing secret hits a command line.
@@ -286,6 +329,7 @@ fi
 # ── Stage 1: preflight ─────────────────────────────────────────────────────
 stage "Preflight checks"
 say "Verifying the runtime and machine before touching anything."
+pause "Press Enter to run the preflight checks"
 
 if [[ ! -f package.json || ! -f docker-compose.yml ]]; then
   troubleshoot "this wizard must run from the repository root" \
@@ -343,10 +387,10 @@ check_port() { # PORT OWNED-CONTAINER-OR-EMPTY
     fi
   fi
 }
-check_port 3306 clean-node-ddd-mysql-dev
-check_port 3307 clean-node-ddd-mysql-test
-check_port 3000 ""
-ok "no conflicting listeners on ports 3306 (dev DB), 3307 (test DB), 3000 (web)"
+check_port "$DEV_PORT" "$DEV_CONTAINER"
+check_port "$TEST_PORT" "$TEST_CONTAINER"
+check_port "$WEB_PORT" ""
+ok "no conflicting listeners on ports $DEV_PORT (dev DB), $TEST_PORT (test DB), $WEB_PORT (web)"
 
 # ── Stage 2: dependency install ─────────────────────────────────────────────
 stage "Install dependencies"
@@ -362,6 +406,7 @@ else
   step "deprecation warnings for old transitive packages (core-js@2, eslint@7, factory-girl, superagent, ...)"
   step "'install scripts not covered by allowScripts' warnings for core-js / event-loop-stats / nodemon (blocked postinstall scripts on this machine)"
   step "later, during the test gates: factory-girl DEP0128 'main' deprecation and 'event-loop-stats not found, ignoring event loop metrics'"
+  pause "Press Enter to install the dependencies (npm ci --no-audit --no-fund)"
   if ! npm ci --no-audit --no-fund; then
     troubleshoot "npm ci failed" \
       "check network / registry access and re-run: npm run setup" \
@@ -383,34 +428,36 @@ env_key_set() { # KEY: true when KEY has a non-empty value in .env
 }
 
 generate_all_credentials() {
-  write_env DB_USERNAME "$(gen_user)"
-  write_env DB_PASSWORD "$(gen_pw)"
-  write_env DB_ROOT_PASSWORD "$(gen_pw)"
+  local key
+  for key in DB_USERNAME DB_PASSWORD DB_ROOT_PASSWORD; do
+    write_env "$key" "$(gen_credential "$key")"
+  done
 }
 
 if [[ ! -f .env ]]; then
   say "No .env found — generating fresh random credentials (openssl rand) into .env."
   say "The database password committed in this repo's history is treated as compromised;"
   say "every machine generates its own. The app and both containers read the same file."
+  pause "Press Enter to generate the credentials and write .env (gitignored, mode 0600)"
   generate_all_credentials
   note ".env is gitignored and written at mode 0600 — never commit real values."
 else
   for key in DB_USERNAME DB_PASSWORD DB_ROOT_PASSWORD; do
     if ! env_key_set "$key"; then
       warn "$key is missing or empty in .env — generating a value for it."
-      if [[ "$key" == "DB_USERNAME" ]]; then
-        write_env "$key" "$(gen_user)"
-      else
-        write_env "$key" "$(gen_pw)"
-      fi
+      pause "Press Enter to generate a value for $key"
+      write_env "$key" "$(gen_credential "$key")"
     fi
   done
 
-  REGEN=0
+  # rotate_credentials is THIS run's decision (auto flag or user's answer) to
+  # replace the credentials in .env — clearly distinct from REGENERATE, the
+  # --regenerate input flag.
+  rotate_credentials=0
   if (( AUTO )); then
     if (( REGENERATE )); then
       say "Existing .env found — regenerating credentials (--regenerate)."
-      REGEN=1
+      rotate_credentials=1
     else
       say "Existing .env found — keeping its credentials."
     fi
@@ -423,13 +470,13 @@ else
       warn "MySQL containers bind credentials at FIRST start: new values only take"
       warn "effect after 'docker compose down -v', which DELETES ALL DATA in both databases."
       if confirm "Erase the database volumes and apply fresh credentials?"; then
-        REGEN=1
+        rotate_credentials=1
       else
         note "keeping the existing credentials."
       fi
     fi
   fi
-  if (( REGEN )); then
+  if (( rotate_credentials )); then
     say "Removing containers and volumes so the new credentials take effect..."
     if ! docker compose down -v; then
       troubleshoot "docker compose down -v failed" \
@@ -445,28 +492,30 @@ ok ".env is in place with DB_USERNAME, DB_PASSWORD, DB_ROOT_PASSWORD"
 # ── Stage 4: database containers ────────────────────────────────────────────
 stage "Start the database containers"
 
-if [[ "$(container_health clean-node-ddd-mysql-dev)" == "healthy" && "$(container_health clean-node-ddd-mysql-test)" == "healthy" ]]; then
+if [[ "$(container_health "$DEV_CONTAINER")" == "healthy" && "$(container_health "$TEST_CONTAINER")" == "healthy" ]]; then
   say "Both database containers are already running and healthy — skipping."
-  note "dev: 127.0.0.1:3306 · test: 127.0.0.1:3307 (volumes mysql-dev-data / mysql-test-data)"
+  note "dev: 127.0.0.1:$DEV_PORT · test: 127.0.0.1:$TEST_PORT (volumes mysql-dev-data / mysql-test-data)"
 else
   say "docker compose up -d starts two fully isolated MySQL 8 containers:"
-  step "dev database  → 127.0.0.1:3306   (container clean-node-ddd-mysql-dev)"
-  step "test database → 127.0.0.1:3307   (container clean-node-ddd-mysql-test)"
+  step "dev database  → 127.0.0.1:$DEV_PORT   (container $DEV_CONTAINER)"
+  step "test database → 127.0.0.1:$TEST_PORT   (container $TEST_CONTAINER)"
   step "data lives in named volumes; restart policy unless-stopped; bound to localhost only"
+  pause "Press Enter to start the containers (docker compose up -d)"
   if ! docker compose up -d; then
     troubleshoot "docker compose up failed" \
       "make sure .env exists with DB_USERNAME / DB_PASSWORD / DB_ROOT_PASSWORD (stage 3 wrote it)" \
       "inspect the resolved config: docker compose config" \
-      "port already taken? check: ss -ltnp 'sport = :3306' and ss -ltnp 'sport = :3307'"
+      "port already taken? check: ss -ltnp 'sport = :$DEV_PORT' and ss -ltnp 'sport = :$TEST_PORT'"
   fi
   say "Waiting for both healthchecks (first boot initializes MySQL — can take a couple of minutes):"
-  for container in clean-node-ddd-mysql-dev clean-node-ddd-mysql-test; do
+  for db in "${DATABASES[@]}"; do
+    container=${db##* }
     printf '  %s ' "$container"
     if ! wait_healthy "$container" 180; then
       troubleshoot "$container did not become healthy in time" \
         "see what it says: docker logs $container | tail -n 30" \
         "healthcheck details: docker inspect --format '{{json .State.Health}}' $container" \
-        "a corrupted volume can hang startup: docker compose down -v && npm run setup (destroys data)"
+        "a corrupted volume can hang startup: $RESET_AND_RERUN"
     fi
     ok "$container is healthy"
   done
@@ -478,10 +527,11 @@ stage "Run database migrations"
 migrate_database() { # NODE_ENV-VALUE CONTAINER LABEL
   local envlabel="$1" container="$2"
   say "Migrating the $envlabel database (sequelize db:migrate)..."
+  pause "Press Enter to migrate the $envlabel database"
   if ! NODE_ENV="$envlabel" npm run sequelize db:migrate; then
     troubleshoot "migrations failed on the $envlabel database" \
       "most common cause: .env credentials don't match the running containers (a regenerated .env without recreating them)" \
-      "make both containers adopt the current .env: docker compose down -v && npm run setup (destroys data)" \
+      "make both containers adopt the current .env: $RESET_AND_RERUN" \
       "check the containers: docker ps --filter name=clean-node-ddd"
   fi
   if ! db_migrated "$container"; then
@@ -490,22 +540,21 @@ migrate_database() { # NODE_ENV-VALUE CONTAINER LABEL
   fi
 }
 
-if db_migrated clean-node-ddd-mysql-dev; then
-  say "dev database is already migrated — skipping."
-else
-  migrate_database development clean-node-ddd-mysql-dev
-fi
-if db_migrated clean-node-ddd-mysql-test; then
-  say "test database is already migrated — skipping."
-else
-  migrate_database test clean-node-ddd-mysql-test
-fi
+for db in "${DATABASES[@]}"; do
+  envlabel=${db%% *}; container=${db##* }
+  if db_migrated "$container"; then
+    say "$envlabel database is already migrated — skipping."
+  else
+    migrate_database "$envlabel" "$container"
+  fi
+done
 ok "schema is up to date on both databases (SequelizeMeta present)"
 
 # ── Stage 6: Gate 1/5 — clean install ───────────────────────────────────────
 stage "Gate 1/5: dependencies install clean"
 
 say "Verifying the tree installs reproducibly from the lockfile (npm ci --dry-run)."
+pause "Press Enter to verify a clean install from the lockfile (npm ci --dry-run)"
 DRY_RUN_OUT=""
 if ! DRY_RUN_OUT=$(npm ci --dry-run --no-audit --no-fund 2>&1); then
   troubleshoot "npm ci does not complete cleanly against the lockfile" \
@@ -523,6 +572,7 @@ ok "lockfile installs cleanly and stays untouched"
 stage "Gate 2/5: lint passes"
 
 say "Running eslint over src, test and config."
+pause "Press Enter to run the linter (npm run lint)"
 if ! npm run lint; then
   troubleshoot "lint is failing" \
     "see the errors: npm run lint" \
@@ -534,12 +584,13 @@ ok "lint is green (zero errors)"
 # ── Stage 8: Gate 3/5 — full suite green ────────────────────────────────────
 stage "Gate 3/5: full test suite passes"
 
-say "Running the unit and integration suites sequentially against the test container (127.0.0.1:3307)."
+say "Running the unit and integration suites sequentially against the test container (127.0.0.1:$TEST_PORT)."
 note "expected noise: factory-girl DEP0128 'main' deprecation; 'event-loop-stats not found, ignoring event loop metrics'."
+pause "Press Enter to run the full test suite (npm run test:all)"
 if ! npm run test:all; then
   troubleshoot "the test suite failed" \
-    "is the test container healthy? docker ps --filter name=clean-node-ddd-mysql-test" \
-    ".env credentials not matching the containers? docker compose down -v && npm run setup (destroys data)" \
+    "is the test container healthy? docker ps --filter name=$TEST_CONTAINER" \
+    ".env credentials not matching the containers? $RESET_AND_RERUN" \
     "never run two suites in parallel — both truncate the same single test database"
 fi
 ok "unit + integration suites are green"
@@ -547,7 +598,7 @@ ok "unit + integration suites are green"
 # ── Stage 9: Gate 4/5 — dev server serves Swagger UI ────────────────────────
 stage "Gate 4/5: dev server serves Swagger UI over HTTP"
 
-DEV_LOG=$(mktemp /tmp/cnddd-setup-dev.XXXXXX)
+DEV_LOG=$(mktemp /tmp/clean-node-ddd-setup-dev-server.XXXXXX)
 DEV_PID=""
 DEV_GROUP=0
 
@@ -571,7 +622,7 @@ stop_dev_server() {
   fi
   local _
   for _ in $(seq 1 10); do
-    if port_busy 3000; then
+    if port_busy "$WEB_PORT"; then
       sleep 1
     else
       return 0
@@ -580,12 +631,12 @@ stop_dev_server() {
   return 1
 }
 
-say "Starting the dev server in the background, then requesting http://127.0.0.1:3000/api/docs."
+say "Starting the dev server in the background, then requesting http://127.0.0.1:$WEB_PORT/api/docs."
 (( AUTO )) || pause "Press Enter to start the dev server (the wizard stops it again after verifying)"
 start_dev_server
 SWAGGER_CODE=000
 for _ in $(seq 1 45); do
-  SWAGGER_CODE=$(curl -s -o /dev/null -w '%{http_code}' -L http://127.0.0.1:3000/api/docs 2>/dev/null || true)
+  SWAGGER_CODE=$(curl -s -o /dev/null -w '%{http_code}' -L "http://127.0.0.1:$WEB_PORT/api/docs" 2>/dev/null || true)
   if [[ "$SWAGGER_CODE" == "200" ]]; then
     break
   fi
@@ -596,21 +647,21 @@ if [[ "$SWAGGER_CODE" != "200" ]]; then
   troubleshoot "the dev server did not serve Swagger UI (last HTTP status: $SWAGGER_CODE)" \
     "read the server log: tail -n 40 $DEV_LOG (kept for inspection)" \
     "a config error (missing DB_* keys) crashes the server before it listens — check .env" \
-    "something else on port 3000? check: ss -ltnp 'sport = :3000'"
+    "something else on port $WEB_PORT? check: ss -ltnp 'sport = :$WEB_PORT'"
 fi
-ok "Swagger UI is being served at http://localhost:3000/api/docs (HTTP 200)"
+ok "Swagger UI is being served at http://localhost:$WEB_PORT/api/docs (HTTP 200)"
 if (( AUTO )); then
   :
 else
-  open_url "http://localhost:3000/api/docs"
+  open_url "http://localhost:$WEB_PORT/api/docs"
   pause "Explore it if you like, then press Enter to stop the verification server"
 fi
 if stop_dev_server; then
   rm -f "$DEV_LOG"
   ok "verification server stopped (start your own any time: npm run dev)"
 else
-  troubleshoot "could not stop the verification server (port 3000 still busy)" \
-    "find and stop it: ss -ltnp 'sport = :3000'"
+  troubleshoot "could not stop the verification server (port $WEB_PORT still busy)" \
+    "find and stop it: ss -ltnp 'sport = :$WEB_PORT'"
 fi
 
 # ── Stage 10: Gate 5/5 — REPL console ───────────────────────────────────────
@@ -631,8 +682,8 @@ if (( AUTO )); then
   else
     troubleshoot "the console booted but the probe failed" \
       "the probe connects with .env credentials — a mismatch with the containers shows as ER_ACCESS_DENIED_ERROR" \
-      "make containers adopt the current .env: docker compose down -v && npm run setup (destroys data)" \
-      "is the dev container healthy? docker ps --filter name=clean-node-ddd-mysql-dev"
+      "make containers adopt the current .env: $RESET_AND_RERUN" \
+      "is the dev container healthy? docker ps --filter name=$DEV_CONTAINER"
   fi
 else
   say "Dropping you into the application's REPL console (npm run console)."
@@ -648,22 +699,22 @@ else
     troubleshoot "the console did not evaluate expressions" \
       "re-run it yourself: npm run console" \
       "a probe that ends in ER_ACCESS_DENIED_ERROR means .env credentials don't match the containers:" \
-      "fix with: docker compose down -v && npm run setup (destroys data)"
+      "fix with: $RESET_AND_RERUN"
   fi
 fi
 
 # ── Summary ─────────────────────────────────────────────────────────────────
 finish
 say "All five verification gates are green. Your environment:"
-step "dev database  → 127.0.0.1:3306 (container clean-node-ddd-mysql-dev)"
-step "test database → 127.0.0.1:3307 (container clean-node-ddd-mysql-test)"
-step "API base: http://localhost:3000/api · Swagger UI: http://localhost:3000/api/docs"
+step "dev database  → 127.0.0.1:$DEV_PORT (container $DEV_CONTAINER)"
+step "test database → 127.0.0.1:$TEST_PORT (container $TEST_CONTAINER)"
+step "API base: http://localhost:$WEB_PORT/api · Swagger UI: http://localhost:$WEB_PORT/api/docs"
 say "Day-to-day commands:"
 step "npm run dev      — start the dev server"
 step "npm run console   — REPL console (the DI container is exposed as 'container')"
 step "npm test          — full suite (unit + integration)"
 note "both databases keep running (restart: unless-stopped) and survive reboots"
-note "wipe everything and start over: docker compose down -v && npm run setup"
+note "wipe everything and start over: $RESET_AND_RERUN"
 
 }
 

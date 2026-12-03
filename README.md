@@ -17,7 +17,7 @@ This repository ships a complete, reproducible local development environment: tw
 npm run setup
 ```
 
-The wizard walks a cold machine to a fully verified environment through ten stages. Each stage explains what it is doing, verifies its outcome, and prints troubleshooting hints if it fails.
+The wizard walks a cold machine to a fully verified environment through ten stages. Each stage explains what it is doing, waits for your confirmation before it acts, verifies its outcome, and prints troubleshooting hints if it fails.
 
 1. **Preflight checks** — runs from the repository root, verifies Node matches the [`.nvmrc`](.nvmrc) pin, that the Docker daemon and compose v2 are reachable, that `curl`/`openssl` are available, and that ports 3306 (dev DB), 3307 (test DB) and 3000 (web) are free.
 2. **Install dependencies** — `npm ci --no-audit --no-fund` (skipped when `node_modules` already exists; verifies `package-lock.json` is left untouched).
@@ -32,7 +32,7 @@ The wizard walks a cold machine to a fully verified environment through ten stag
 
 The wizard is **resumable**: stop at any time with Ctrl-C and re-run `npm run setup` — completed steps are detected via state checks (existing `node_modules`, `.env` keys, container health, migrated schema) and skipped, so a failed step never restarts everything.
 
-Two flags exist for smoke testing and automation: `npm run setup -- --auto` runs fully non-interactively and verifies every gate programmatically; adding `--regenerate` (only with `--auto`) answers the existing-`.env` question with "regenerate" so that branch can be exercised.
+Two flags exist for smoke testing and automation: `npm run setup -- --auto` runs fully non-interactively (every confirmation pause is skipped) and verifies every gate programmatically; adding `--regenerate` answers the existing-`.env` question with "regenerate" so that branch can be exercised. `--regenerate` is only valid together with `--auto` — on its own the wizard refuses it with a usage note (an interactive run asks the credential question itself; for non-interactive rotation use `npm run setup -- --auto --regenerate`).
 
 ### Manual Path
 
@@ -81,7 +81,7 @@ A single `.env` file in the repository root is the source of truth. It is gitign
 | `DB_PASSWORD` | Password for that application user | The application ([`config/database.js`](config/database.js), dev and test) **and** [`docker-compose.yml`](docker-compose.yml) (`MYSQL_PASSWORD` in both services) |
 | `DB_ROOT_PASSWORD` | MySQL root password, used only inside the containers | [`docker-compose.yml`](docker-compose.yml) only (`MYSQL_ROOT_PASSWORD` in both services) — the application never connects as root |
 
-All three values are interpolated by compose into the `MYSQL_*` variables that provision both containers. The application connects with only `DB_USERNAME`/`DB_PASSWORD`; the host (`127.0.0.1`), ports (3306 dev / 3307 test) and database name (`clean_node_ddd`) are structural config in [`config/database.js`](config/database.js), not environment variables. Production is unchanged and different: with `NODE_ENV=production`, [`config/database.js`](config/database.js) serves `process.env.DATABASE_URL` instead.
+All three values are interpolated by compose into the `MYSQL_*` variables that provision both containers. The application connects with only `DB_USERNAME`/`DB_PASSWORD`; the host (`127.0.0.1`), ports (3306 dev / 3307 test) and database name (`clean_node_ddd`) are structural config in [`config/database.js`](config/database.js), not environment variables. Production is unchanged and different: with `NODE_ENV=production`, [`config/database.js`](config/database.js) serves `process.env.DATABASE_URL` instead — and loads dotenv only outside production, so the production path reads the pure environment (the production migration command passes `--url` explicitly).
 
 **Expect loud failures when `.env` is missing — that is by design.** [`docker-compose.yml`](docker-compose.yml) uses mandatory variable interpolation (`${DB_USERNAME:?...}`), so *every* `docker compose` command (`up`, `down`, `ps`, `config`, ...) reads `.env` and exits before doing anything if it is absent, with the actionable message `DB_USERNAME is not set. Copy .env.example to .env in the repository root and fill in real values.` Run the wizard (it creates `.env` in stage 3) or copy `.env.example` first — the error's instruction is the fix. The application fails loudly too: [`config/database.js`](config/database.js) throws when `DB_USERNAME`/`DB_PASSWORD` are unset in development/test, so the dev server or console crashes at boot with the same guidance.
 
@@ -97,7 +97,7 @@ All three values are interpolated by compose into the `MYSQL_*` variables that p
 - Both containers create the same database (`clean_node_ddd`) — isolation comes from the container, not the name.
 - Ports are bound to `127.0.0.1` only: the databases are not exposed on the network.
 - `restart: unless-stopped` — the containers keep running and come back automatically after reboots; there is no per-session startup ritual.
-- Both services have healthchecks (`mysqladmin ping`); `docker compose up -d --wait` (or the wizard) waits for them to report healthy.
+- Both services have healthchecks that log in with the container's own application credentials and run a real query (`SELECT 1` on `clean_node_ddd`), so `healthy` means connectable with the credentials the app uses — not just that the MySQL server process is up. `docker compose up -d --wait` (or the wizard) waits for them to report healthy.
 - Data lives in the named volumes `mysql-dev-data` and `mysql-test-data`. It survives container recreation and `docker compose down`.
 
 **Resetting:** `docker compose down -v` removes the containers *and* both volumes — all data in both databases is destroyed. Re-run `npm run setup` (or the manual path) to rebuild from scratch. Because MySQL binds credentials at first start, changed `.env` credentials only take effect after `docker compose down -v` and a fresh start (the wizard warns about exactly this when regenerating credentials).
