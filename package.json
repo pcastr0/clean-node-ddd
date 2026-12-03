@@ -15,6 +15,7 @@
     "test:integration": "cross-env NODE_PATH=. NODE_ENV=test mocha --config test/.mocharc.integration.js",
     "coverage": "cross-env NODE_PATH=. NODE_ENV=test nyc mocha --config test/.mocharc.unit.js",
     "lint": "eslint {src,test,config}/**/*.js",
+    "setup": "bash scripts/setup.sh",
     "sequelize": "cross-env NODE_PATH=. sequelize",
     "console": "cross-env NODE_PATH=. node src/interfaces/console/index.js",
     "heroku-postbuild": "NODE_ENV=production NODE_PATH=. sequelize db:migrate --url=$DATABASE_URL",
