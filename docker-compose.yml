@@ -1,0 +1,57 @@
+# Local development databases: two fully isolated MySQL containers (dev and
+# test) sharing one compose project. Both carry the same database name;
+# isolation comes from the container, not the name.
+#
+# Credentials are interpolated from the gitignored .env file in the
+# repository root (see .env.example). Never commit real values.
+#
+# The project name is pinned below so that container, volume, and network
+# names stay identical regardless of which directory (or git worktree)
+# compose is run from.
+
+name: clean-node-ddd
+
+services:
+  mysql-dev:
+    image: mysql:8
+    container_name: clean-node-ddd-mysql-dev
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:3306:3306'
+    environment:
+      MYSQL_DATABASE: clean_node_ddd
+      MYSQL_USER: ${DB_USERNAME:?DB_USERNAME is not set. Copy .env.example to .env in the repository root and fill in real values.}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is not set. Copy .env.example to .env in the repository root and fill in real values.}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?DB_ROOT_PASSWORD is not set. Copy .env.example to .env in the repository root and fill in real values.}
+    volumes:
+      - mysql-dev-data:/var/lib/mysql
+    healthcheck:
+      test: ['CMD-SHELL', 'mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD --silent']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+
+  mysql-test:
+    image: mysql:8
+    container_name: clean-node-ddd-mysql-test
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:3307:3306'
+    environment:
+      MYSQL_DATABASE: clean_node_ddd
+      MYSQL_USER: ${DB_USERNAME:?DB_USERNAME is not set. Copy .env.example to .env in the repository root and fill in real values.}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is not set. Copy .env.example to .env in the repository root and fill in real values.}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?DB_ROOT_PASSWORD is not set. Copy .env.example to .env in the repository root and fill in real values.}
+    volumes:
+      - mysql-test-data:/var/lib/mysql
+    healthcheck:
+      test: ['CMD-SHELL', 'mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD --silent']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+
+volumes:
+  mysql-dev-data:
+  mysql-test-data:
