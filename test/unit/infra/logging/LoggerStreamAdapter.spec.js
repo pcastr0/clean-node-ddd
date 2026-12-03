@@ -15,7 +15,7 @@ describe('Infra :: Logging :: LoggerStreamAdapter', () => {
         info(message) {
           expect(message).to.equal('Sliced message');
         }
-      }
+      };
 
       LoggerStreamAdapter.toStream(fakeLogger).write('Sliced message\n');
     });
